@@ -1,6 +1,8 @@
 import re
 from pathlib import Path
 from dataclasses import dataclass
+from datetime import datetime, timezone, timedelta
+from urllib.parse import quote
 from playwright.sync_api import (
     Page, 
     BrowserContext, 
@@ -81,9 +83,9 @@ class PacsExtractor:
             page.get_by_role("textbox", name="Enter your username").fill(self.username, timeout=10000)
             page.get_by_role("textbox", name="Enter your password").fill(self.password, timeout=10000)
             page.get_by_role("button", name=re.compile("Sign In", re.IGNORECASE)).click()
-        except pwerror:
+        except pwerror as err:
             print('no login form found')
-            print(f"detail error: {pwerror.message.splitlines()[0]}")
+            print(f"detail error: {err.message.splitlines()[0]}")
             return False
 
         # verify dashboard loaded
@@ -97,21 +99,21 @@ class PacsExtractor:
             return False
 
 
-    def _search_accession(self, page: Page, accession: str) -> None:
-        print(f'searching accession {accession}...')
+    def _search_accession(self, page: Page, px: DataPx) -> None:
+        print(f'searching accession {px.accession}...')
 
         search_box = page.get_by_role("textbox", name="Accession No.")
-        search_box.fill(accession)
+        search_box.fill(px.accession)
         page.get_by_role("button", name=re.compile("Search", re.IGNORECASE)).click()
 
         page.wait_for_load_state("load")
 
         #verify only one result
-        accession_cell = page.get_by_role("cell", name=accession, exact=True)
+        accession_cell = page.get_by_role("cell", name=px.accession, exact=True)
         try:
             pwexpect(accession_cell).to_be_visible(timeout=8000)
         except AssertionError:
-            raise ValueError(f"accession {accession} not found")
+            raise ValueError(f"accession {px.accession} not found")
 
         lines = page.locator("tbody tr")
         try:
@@ -121,6 +123,10 @@ class PacsExtractor:
             raise ValueError(f"found {line_count} result, expected one result only for accession. cannot continue")
 
         print('accession found, start extracting data...')
+
+        row = lines.first
+        exam_data = row.locator('td[data-title="Study Date"]')
+        px.date_exam = exam_data.inner_text().strip()
 
         page.wait_for_load_state("load")
         page.get_by_role("cell").first.click()
@@ -147,7 +153,7 @@ class PacsExtractor:
             pwexpect(btn_link_pdf.or_(btn_download).first).to_be_visible(timeout=15000)
 
             if btn_link_pdf.first.is_visible():
-                all_btn = [btn_link_pdf]
+                all_btn = [btn_link_pdf.first]
             else:
                 all_btn = btn_download.all()
 
@@ -167,11 +173,11 @@ class PacsExtractor:
 
                 downloadpw = download_info.value
                 base_name = Path(downloadpw.suggested_filename).stem
-                filename = f"{base_name} - {clean_name}-{exam_name}.pdf"
+                filename = f"{base_name}-{clean_name}-{exam_name}.pdf"
                 download_path = self.folder_download/filename
 
                 if download_path in download_list:
-                    filename = f"{base_name} ({idx}) - {clean_name} - {exam_name}.pdf"
+                    filename = f"{base_name} ({idx})-{clean_name}-{exam_name}.pdf"
                     download_path = self.folder_download/filename
             
                 downloadpw.save_as(download_path)
@@ -225,7 +231,8 @@ class PacsExtractor:
             return link_pacs
 
         finally:
-            page_share.close()
+            if not page_share.is_closed():
+                page_share.close()
 
 
     def extracting(self, px: DataPx) -> tuple[list[Path], str]:
@@ -234,7 +241,7 @@ class PacsExtractor:
             if not self._login(page):
                 raise RuntimeError('canceled because cant login to pacs')
             
-            self._search_accession(page, px.accession)
+            self._search_accession(page, px)
             path_pdf = self._download_pdf(page, px)
             link_pacs = self._create_link(page)
 
@@ -242,7 +249,55 @@ class PacsExtractor:
             return path_pdf, link_pacs
         
         finally:
-            page.close()
+            if not page.is_closed():
+                page.close()
+
+
+
+class WaBuilder:
+    BASE_URL = "https://wa.me"
+    WIB_TZ = timezone(timedelta(hours=7))
+
+    def __init__(self, message_template: str) -> None:
+        self.message_template = message_template.strip()
+
+
+    @staticmethod
+    def _get_wib_greeting() -> str:
+        current_hour = datetime.now(WaBuilder.WIB_TZ).hour
+
+        if 4 <= current_hour < 11:
+            return "Selamat Pagi"
+        elif 11 <= current_hour < 15:
+            return "Selamat Siang"
+        elif 15 <= current_hour < 18:
+            return "Selamat Sore"
+        else:
+            return "Selamat Malam"
+
+
+    def compose(self, px: DataPx, link_pacs: str) -> str:
+        greeting = self._get_wib_greeting()
+        tanggal = px.date_exam
+
+        return self.message_template.format(
+            greeting = greeting,
+            name = px.name,
+            date_exam = tanggal,
+            exam = px.exam,
+            link_pacs = link_pacs
+        )
+
+
+    def create_wa_link(self, px: DataPx, link_pacs: str) -> str:
+        if not px.wa_number or len(px.wa_number) < 8:
+            raise ValueError(f"Invalid WA Number for {px.name}: {px.wa_number}")
+
+        message = self.compose(px, link_pacs)
+        encode = quote(message, safe='')
+
+        return f"{self.BASE_URL}/{px.wa_number}?text={encode}"
+
 
 
 
@@ -264,11 +319,16 @@ if __name__ == "__main__":
             folder_download = folder_pdf
         )
 
+        wa_builder = WaBuilder(message_template=credentials.wa_template)
+
         try:
             file_pdf, url_pacs = bot.extracting(test_px)
-            print('uji coba stateless OOP berhasil')
-            print(f"total file PDF ({len(file_pdf)}): {file_pdf}")
+            wa_url = wa_builder.create_wa_link(px=test_px, link_pacs=url_pacs)
+
+            print('uji coba tahap 2A stateless OOP berhasil')
+            print(f"total file PDF ({len(file_pdf)}): {[f.name for f in file_pdf]}")
             print(f"link pacs: {url_pacs}")
+            print(f"link kirim WA: {wa_url}")
 
         except Exception as e:
             print(f"proses dihentikan: {e}")
