@@ -3,7 +3,6 @@ from pathlib import Path
 from playwright.sync_api import (
     Page, 
     BrowserContext, 
-    sync_playwright, 
     Error as pwerror,
     TimeoutError as pwtimeout,
     expect as pwexpect
@@ -28,6 +27,13 @@ class PacsExtractor:
     def _clean_text(text:str) -> str:
         clean_text = re.sub(r'[\\/*?:"<>|]', "-", text)
         return " ".join(clean_text.split())
+
+    @staticmethod
+    def _normalize_rm(rm: str) -> str:
+        clean = re.sub(r"[^A-Za-z0-9]", "", str(rm)).upper()
+        if clean.isdigit():
+            return clean.lstrip('0') or "0"
+        return clean
 
 
     def login(self) -> None:
@@ -101,6 +107,10 @@ class PacsExtractor:
         if actual_accession != px.accession:
             raise ValueError(f"accession {px.accession} not found (closest match: {actual_accession})")
 
+        pacs_rm = row.locator('td[data-title="Patient ID"]').inner_text().strip()
+        if not pacs_rm or self._normalize_rm(pacs_rm) != self._normalize_rm(px.rm):
+            raise ValueError(f"RM mismatch (Sheet: {px.rm} vs PACS: {pacs_rm or 'empety'})")
+        
         print('accession found, start extracting data...')
 
         exam_data = row.locator('td[data-title="Study Date"]')
@@ -187,8 +197,8 @@ class PacsExtractor:
                     downloadpw.save_as(download_path)
                 except (PermissionError, pwerror) as err:
                     err_text = str(err).upper()
-                    if any(k in err_text for k in ("EBUSY", "EPRM", "PERMISSION", "LOCKED")):
-                        raise PermissionError(f"File opened in another aplication, close it first")
+                    if any(k in err_text for k in ("EBUSY", "EPERM", "PERMISSION", "LOCKED")):
+                        raise PermissionError(f"File opened in another application, close it first")
                     raise
 
                 download_list.append(download_path)

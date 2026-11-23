@@ -47,6 +47,11 @@ class SheetManager:
                     self.mark_error(row_idx, "Accession number is empty")
                     continue
 
+                if not px.rm:
+                    print(f"[WARNING] line {row_idx} Checkbox is True, but RM is empty")
+                    self.mark_error(row_idx, "RM is empty")
+                    continue
+
                 if len(px.wa_number) < 8:
                     print(f"[WARNING] line {row_idx} checkbox is TRUE, but WA number is empty")
                     self.mark_error(row_idx, "invalid or empty WA number")
