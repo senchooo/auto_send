@@ -1,10 +1,14 @@
-pacs_url = "HERE PACS URL"
-pacs_username = "HERE USERNAME PACS"
-pacs_password = "HERE PASSWORD PACS"
+pacs_url = "https://pacs.example-hospital.com/Login"
+pacs_username = "your_pacs_username"
+pacs_password = "your_pacs_password"
+
+headless_mode = True
 
 service_account_file = "service_account.json"
-spreadsheet_id = "YOUR ID SPREADSHEET"
-worksheet_name = "YOUR WORKSHEET NAME IN SPREADSHEET"
+spreadsheet_id = "your_google_spreadsheet_id"
+worksheet_name = "your_worksheet_name_in_spreadsheet"
+pdf_folder_name = "your_file_name"
+start_row = 5
 
 col_map = {
     "name": 1,
@@ -20,5 +24,13 @@ col_map = {
 }
 
 wa_template = """
-HERE {greeting}, {date_exam}, {exam}, and {link_pacs} PATIENT
+{greeting}, 
+
+{name},
+
+{date_exam},
+
+{exam},
+
+{link_pacs}
 """

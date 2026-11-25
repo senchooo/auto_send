@@ -1,17 +1,41 @@
 from pathlib import Path
+
 import gspread
-from gspread.utils import rowcol_to_a1
+from gspread.utils import rowcol_to_a1, ValueInputOption
 
 from models import DataPx, QueueItem
 
 
-
 class SheetManager:
-    def __init__(self, service_acc_path: str | Path, spreadsheet_id: str, worksheet_name: str, col_map: dict[str, int]) -> None:
+    REQUIRED_COLUMNS = (
+        "name",
+        "rm",
+        "exam",
+        "time_exam",
+        "time_read",
+        "accession",
+        "wa_number",
+        "trigger",
+        "status",
+        "link_wa"
+    )
+
+    def __init__(self, service_acc_path: str | Path, spreadsheet_id: str, worksheet_name: str, col_map: dict[str, int], start_row: int = 5) -> None:
+        missing_cols = [col for col in self.REQUIRED_COLUMNS if col not in col_map]
+        if missing_cols:
+            raise ValueError(f"Missing required col_map keys: {', '.join(missing_cols)}")
+
+        invalid_cols = [f"{key}={val}" for key, val in col_map.items() if isinstance(val, bool) or not isinstance(val, int) or val < 1]
+        if invalid_cols:
+            raise ValueError(f"col_map values must be integer >= 1: {', '.join(invalid_cols)}")
+
+        if isinstance(start_row, bool) or not isinstance(start_row, int) or start_row < 1:
+            raise ValueError("start_row must be an integer >= 1")
+
         self.client = gspread.service_account(filename=Path(service_acc_path))
         self.sheet = self.client.open_by_key(spreadsheet_id).worksheet(worksheet_name)
         self.col_map = col_map
-
+        self.start_row = start_row
 
     def _get_val(self, row: list[str], key: str) -> str:
         if key not in self.col_map:
@@ -22,46 +46,54 @@ class SheetManager:
             return row[col_idx].strip()
         return ""
 
+    def _build_error_payload(self, row_number: int, error_msg: str) -> list[dict]:
+        lines = str(error_msg or "").strip().splitlines()
+        clean_err = lines[0] if lines else "Unknown Error"
+
+        return [
+            {
+                "range": rowcol_to_a1(row_number, self.col_map["status"]),
+                "values": [[f"ERROR: {clean_err}"]]
+            },
+            {
+                "range": rowcol_to_a1(row_number, self.col_map["trigger"]),
+                "values": [[False]]
+            }
+        ]
 
     def get_pending_queue(self) -> list[QueueItem]:
-        print("read queue from spreadsheet")
+        print("Reading queue from spreadsheet")
         all_rows = self.sheet.get_all_values()
         queue: list[QueueItem] = []
+        error_payload: list[dict] = []
 
-        for row_idx, row in enumerate(all_rows[4:], start=5):
+        for row_idx, row in enumerate(all_rows[self.start_row - 1:], start=self.start_row):
             trigger_val = self._get_val(row, "trigger").upper()
             status_val = self._get_val(row, "status").upper()
 
             if trigger_val == "TRUE" and not status_val.startswith("DONE"):
                 px = DataPx(
                     accession=self._get_val(row, "accession"),
-                    name = self._get_val(row, "name"),
-                    exam = self._get_val(row, "exam"),
-                    rm = self._get_val(row, "rm"),
-                    wa_number = self._get_val(row, "wa_number"),
-                    date_exam = self._get_val(row, "date_exam")
+                    name=self._get_val(row, "name"),
+                    exam=self._get_val(row, "exam"),
+                    rm=self._get_val(row, "rm"),
+                    wa_number=self._get_val(row, "wa_number"),
+                    date_exam=self._get_val(row, "date_exam")
                 )
 
-                if not px.accession:
-                    print(f"[WARNING] line {row_idx} checkbox is TRUE, but accession number is empty")
-                    self.mark_error(row_idx, "Accession number is empty")
-                    continue
-
-                if not px.rm:
-                    print(f"[WARNING] line {row_idx} Checkbox is True, but RM is empty")
-                    self.mark_error(row_idx, "RM is empty")
-                    continue
-
-                if len(px.wa_number) < 8:
-                    print(f"[WARNING] line {row_idx} checkbox is TRUE, but WA number is empty")
-                    self.mark_error(row_idx, "invalid or empty WA number")
+                error_reason = px.validate_for_queue()
+                if error_reason:
+                    print(f"[WARNING] Row {row_idx} skipped: {error_reason}")
+                    error_payload.extend(self._build_error_payload(row_idx, error_reason))
                     continue
 
                 queue.append(QueueItem(row_number=row_idx, px=px))
 
-        print(f'found {len(queue)} patient in queue')
+        if error_payload:
+            self.sheet.batch_update(error_payload, value_input_option=ValueInputOption.user_entered)
+        
+        print(f"Found {len(queue)} patient in queue")
         return queue
-
 
     def mark_success(self, row_number: int, wa_url: str, px: DataPx) -> None:
         safe_wa_url = wa_url.replace('"', '""')
@@ -70,11 +102,11 @@ class SheetManager:
         payload = [
             {
                 "range": rowcol_to_a1(row_number, self.col_map["time_exam"]),
-                "values": [[px.time_exam]]
+                "values": [[px.time_exam or "-"]]
             },
             {
                 "range": rowcol_to_a1(row_number, self.col_map["time_read"]),
-                "values": [[px.time_read]]
+                "values": [[px.time_read or "-"]]
             },
             {
                 "range": rowcol_to_a1(row_number, self.col_map["status"]),
@@ -86,21 +118,8 @@ class SheetManager:
             }
         ]
 
-        self.sheet.batch_update(payload, value_input_option="USER_ENTERED")
+        self.sheet.batch_update(payload, value_input_option=ValueInputOption.user_entered)
 
-
-    def mark_error (self, row_number: int, error_msg: str) -> None:
-        clean_err = str(error_msg).strip().splitlines()[0] if error_msg else "Unknown Error"
-
-        payload = [
-            {
-                "range": rowcol_to_a1(row_number, self.col_map["status"]),
-                "values": [[f"ERROR: {clean_err}"]]
-            },
-            {
-                "range": rowcol_to_a1(row_number, self.col_map["trigger"]),
-                "values": [[False]]
-            }
-        ]
-
-        self.sheet.batch_update(payload, value_input_option="USER_ENTERED")
+    def mark_error(self, row_number: int, error_msg: str) -> None:
+        payload = self._build_error_payload(row_number, error_msg)
+        self.sheet.batch_update(payload, value_input_option=ValueInputOption.user_entered)

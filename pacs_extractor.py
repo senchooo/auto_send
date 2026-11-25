@@ -1,5 +1,6 @@
 import re
 from pathlib import Path
+
 from playwright.sync_api import (
     Page, 
     BrowserContext, 
@@ -9,7 +10,6 @@ from playwright.sync_api import (
     )
 
 from models import DataPx
-
 
 
 class PacsExtractor:
@@ -22,34 +22,42 @@ class PacsExtractor:
         self.url_login = url_login
         self.page: Page = self.context.new_page()
 
+    @property
+    def is_page_closed(self) -> bool:
+        return self.page.is_closed()
+    
+    @staticmethod
+    def _clean_filename(text: str) -> str:
+        cleaned = re.sub(r'[\\/*?:"<>|]', "-", str(text or ""))
+        return " ".join(cleaned.split())
 
     @staticmethod
-    def _clean_text(text:str) -> str:
-        clean_text = re.sub(r'[\\/*?:"<>|]', "-", text)
-        return " ".join(clean_text.split())
+    def _first_error_line(err: pwerror) -> str:
+        lines = (err.message or str(err)).splitlines()
+        return lines[0] if lines else "Unknown Playwright error"
 
     @staticmethod
-    def _normalize_rm(rm: str) -> str:
-        clean = re.sub(r"[^A-Za-z0-9]", "", str(rm)).upper()
-        if clean.isdigit():
-            return clean.lstrip('0') or "0"
-        return clean
-
+    def _safe_close(page: Page) -> None:
+        try:
+            if not page.is_closed():
+                page.close()
+        except pwerror:
+            pass
 
     def login(self) -> None:
-        print('accessing pacs')
+        print('Accessing PACS...')
 
-        # check server & internet connection
+        # Check server & internet connection
         try:
             response = self.page.goto(self.url_login, timeout=20000)
             if response and response.status >= 400:
-                raise RuntimeError(f"server error: HTTP Status {response.status}")
-        except pwtimeout: 
-            raise RuntimeError('timeout server')
+                raise RuntimeError(f"Server error: HTTP Status {response.status}")
+        except pwtimeout as err: 
+            raise RuntimeError('Server timeout') from err
         except pwerror as err:
-            raise RuntimeError(f"failed connect to internet/server: {err.message.splitlines()[0]}")
+            raise RuntimeError(f"Failed to connect to internet/server: {self._first_error_line(err)}") from err
 
-        # pop up cahe & cookies
+        # Pop-up cache & cookies
         try:
             accept_link = self.page.get_by_role("link", name=re.compile("Accept", re.IGNORECASE))
             accept_btn = self.page.get_by_role("button", name=re.compile("Accept", re.IGNORECASE))
@@ -59,24 +67,23 @@ class PacsExtractor:
 
         # login
         try:
-            print('process login...')
+            print('Processing login...')
             self.page.get_by_role("textbox", name="Enter your username").fill(self.username, timeout=10000)
             self.page.get_by_role("textbox", name="Enter your password").fill(self.password, timeout=10000)
             self.page.get_by_role("button", name=re.compile("Sign In", re.IGNORECASE)).click()
         except pwerror as err:
-            raise RuntimeError(f"no login form found: {err.message.splitlines()[0]}")
+            raise RuntimeError(f"No login form found: {self._first_error_line(err)}") from err
 
-        # verify dashboard loaded
+        # Verify dashboard loaded
         try:
-            accesion_column = self.page.get_by_role("textbox", name="Accession No.")
-            pwexpect(accesion_column).to_be_visible(timeout=15000)
-            print('login success')
-        except AssertionError:
-            raise RuntimeError("login failed, check username or password or server error")
-        
+            accession_column = self.page.get_by_role("textbox", name="Accession No.")
+            pwexpect(accession_column).to_be_visible(timeout=15000)
+            print("Login success")
+        except AssertionError as err:
+            raise RuntimeError("Login failed, check username, password or server status") from err
 
     def _search_accession(self, px: DataPx) -> None:
-        print(f'searching accession {px.accession}...')
+        print(f"Searching accession {px.accession}...")
 
         search_box = self.page.get_by_role("textbox", name="Accession No.")
         search_box.clear()
@@ -92,50 +99,46 @@ class PacsExtractor:
         matching_cells = self.page.locator('td[data-title="Accession No."]', has_text=px.accession)
         try:
             pwexpect(matching_cells.first).to_be_visible(timeout=8000)
-        except AssertionError:
-            raise ValueError(f"accession {px.accession} not found")
+        except AssertionError as err:
+            raise ValueError(f"Accession {px.accession} not found") from err
 
         lines = self.page.locator("tbody tr")
         try:
             pwexpect(lines).to_have_count(1, timeout=5000)
-        except AssertionError:
+        except AssertionError as err:
             line_count = lines.count()
-            raise ValueError(f"found {line_count} result, expected one result only for accession {px.accession}. cannot continue")
+            raise ValueError(f"Found {line_count} results, expected one result only for accession {px.accession}. Cannot continue") from err
 
         row = lines.first
-        actual_accession = (row.locator('td[data-title="Accession No."]').inner_text().strip())
+        actual_accession = row.locator('td[data-title="Accession No."]').inner_text().strip()
         if actual_accession != px.accession:
-            raise ValueError(f"accession {px.accession} not found (closest match: {actual_accession})")
+            raise ValueError(f"Accession {px.accession} not found (closest match: {actual_accession})")
 
         pacs_rm = row.locator('td[data-title="Patient ID"]').inner_text().strip()
-        if not pacs_rm or self._normalize_rm(pacs_rm) != self._normalize_rm(px.rm):
-            raise ValueError(f"RM mismatch (Sheet: {px.rm} vs PACS: {pacs_rm or 'empety'})")
+        if not pacs_rm or DataPx.normalize_rm(pacs_rm) != px.normalized_rm:
+            raise ValueError(f"RM mismatch (Sheet: {px.rm or 'empty'} vs PACS: {pacs_rm or 'empty'})")
         
-        print('accession found, start extracting data...')
+        print('Accession & RM verified, start extracting data...')
 
-        exam_data = row.locator('td[data-title="Study Date"]')
-        px.date_exam = exam_data.inner_text().strip()
-
-        time_data = row.locator('td[data-title="Study Time"]')
-        px.time_exam = time_data.inner_text().strip()
+        px.date_exam = row.locator('td[data-title="Study Date"]').inner_text().strip()
+        px.time_exam = row.locator('td[data-title="Study Time"]').inner_text().strip()
 
         self.page.wait_for_load_state("load")
         row.get_by_role("cell").first.click()
 
-
     def _download_pdf(self, px: DataPx) -> list[Path]:
-        print('downloading pdf report...')
+        print("Downloading PDF report...")
 
         show_report_btn = self.page.get_by_role("link", name=re.compile("Show Report", re.IGNORECASE))
         try:
             with self.page.expect_popup(timeout=8000) as page1_info:
                 show_report_btn.click(timeout=4000)
-        except pwtimeout:
-            raise ValueError("Report not available yet")
+        except pwtimeout as err:
+            raise ValueError("Report not available yet") from err
         page_report = page1_info.value
 
         extra_popup: list[Page] = []
-        page_report.on("popup", lambda popup: extra_popup.append(popup))
+        page_report.on("popup", extra_popup.append)
 
         download_list: list[Path] = []
 
@@ -149,7 +152,7 @@ class PacsExtractor:
 
             try:
                 page_report.wait_for_load_state("networkidle", timeout=3000)
-            except Exception:
+            except pwtimeout:
                 pass
 
             inserted_cell = page_report.locator("td", has_text=re.compile("Report Inserted", re.IGNORECASE)).locator("xpath=following-sibling::td[1]")
@@ -158,31 +161,36 @@ class PacsExtractor:
                 raw_inserted = inserted_cell.first.inner_text().strip()
                 match_time = re.search(r"\d{1,2}:\d{2}", raw_inserted)
                 px.time_read = match_time.group(0) if match_time else "-"
+            else:
+                px.time_read = "-"
 
             special_exam = "cardiac" in px.exam.strip().lower()
             has_link_pdf = btn_link_pdf.count() > 0 and btn_link_pdf.first.is_visible()
 
             if special_exam:
-                print('with special exam')
+                print("Mode: special exam (link PDF + attachment panel)")
                 all_btn = ([btn_link_pdf.first] if has_link_pdf else []) + btn_download.all()
             elif has_link_pdf:
-                print('with download pdf')
+                print("Mode: standard PDF link")
                 all_btn = [btn_link_pdf.first]
             else:
-                print('all download button')
+                print("Mode: attachment panel buttons")
                 all_btn = btn_download.all()
 
             total_btn = len(all_btn)
-            print(f'detected {total_btn} report files to download')
+            if total_btn == 0:
+                raise ValueError("No downloadable report file found")
+            
+            print(f"Detected {total_btn} report file to download")
 
-            clean_name = self._clean_text(px.name)
-            exam_name = self._clean_text(px.exam)
-            clean_rm = self._clean_text(px.rm)
-            clean_acc = self._clean_text(px.accession)
+            clean_name = self._clean_filename(px.name)
+            exam_name = self._clean_filename(px.exam)
+            clean_rm = self._clean_filename(px.rm)
+            clean_acc = self._clean_filename(px.accession)
 
             for idx, button in enumerate(all_btn, start=1):
                 with page_report.expect_download(timeout=15000) as download_info:
-                        button.click()
+                    button.click()
 
                 downloadpw = download_info.value
 
@@ -191,60 +199,47 @@ class PacsExtractor:
                 else:
                     filename = f"{clean_name} ({clean_rm})-{exam_name}-{clean_acc}.pdf"
             
-                download_path = self.folder_download/filename
+                download_path = self.folder_download / filename
 
                 try:
                     downloadpw.save_as(download_path)
                 except (PermissionError, pwerror) as err:
                     err_text = str(err).upper()
                     if any(k in err_text for k in ("EBUSY", "EPERM", "PERMISSION", "LOCKED")):
-                        raise PermissionError(f"File opened in another application, close it first")
+                        raise PermissionError("File opened in another application, close it first") from err
                     raise
 
                 download_list.append(download_path)
-
-                print(f'[{idx}/{total_btn}]pdf report saved to {download_path}')
+                print(f"[{idx}/{total_btn}] PDF report saved to {download_path}")
 
                 for popup in extra_popup:
-                    try:
-                        if not popup.is_closed():
-                            popup.close()
-                    except pwerror:
-                        pass
+                    self._safe_close(popup)
                 extra_popup.clear()
 
             return download_list
 
         finally:
             for popup in extra_popup:
-                try:
-                    if not popup.is_closed():
-                        popup.close()
-                except pwerror:
-                    pass
-            try:
-                if not page_report.is_closed():
-                    page_report.close()
-            except pwerror:
-                pass
-
+                self._safe_close(popup)
+            self._safe_close(page_report)
 
     def _create_link(self) -> str:
-        print('create link pacs...')
+        print("Creating PACS share link...")
 
         self.page.get_by_role("button", name=re.compile("Share", re.IGNORECASE)).click()
-        with self.page.expect_popup() as page2_info:
+        with self.page.expect_popup(timeout=15000) as page2_info:
             self.page.get_by_role("link", name="Via link").click()
         page_share = page2_info.value
-        page_share.wait_for_load_state("load")
-
+        
         try:
+            page_share.wait_for_load_state("load")
+
             page_share.get_by_role("textbox", name="Set Expiration").click()
             page_share.get_by_title("Clear selection").click()
             page_share.get_by_title("Close the picker").click()
 
             page_share.locator("div:nth-child(4) > .switch > .checkmark").click()
-            page_share.get_by_role ("button", name="Share", exact=True).click()
+            page_share.get_by_role("button", name="Share", exact=True).click()
 
             link_position = page_share.locator("div.alert-success", has_text="Below is the share link to access the study:")
             pwexpect(link_position).to_be_visible(timeout=10000)
@@ -253,16 +248,14 @@ class PacsExtractor:
             position = link_position.inner_text()
             match = re.search(r"https?://\S+", position)
             if not match:
-                raise ValueError(f"Link pacs not found: {position}")
+                raise ValueError(f"PACS link not found: {position}")
 
             link_pacs = match.group(0).strip()
-            print(f"link pacs found {link_pacs}")
+            print(f"PACS link found: {link_pacs}")
             return link_pacs
 
         finally:
-            if not page_share.is_closed():
-                page_share.close()
-
+            self._safe_close(page_share)
 
     def extracting(self, px: DataPx) -> tuple[list[Path], str]:
         try:
@@ -270,8 +263,7 @@ class PacsExtractor:
             path_pdf = self._download_pdf(px)
             link_pacs = self._create_link()
 
-            print(f"all data px {px.accession} successfully extract")
-
+            print(f"All data for accession {px.accession} successfully extracted")
             return path_pdf, link_pacs
 
         except Exception:
@@ -281,8 +273,6 @@ class PacsExtractor:
                 pass
             raise
 
-
     def close(self) -> None:
-        if not self.page.is_closed():
-            self.page.close()
+        self._safe_close(self.page)
 
