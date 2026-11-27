@@ -3,11 +3,12 @@ pacs_username = "your_pacs_username"
 pacs_password = "your_pacs_password"
 
 headless_mode = True
+browser_channel = "msedge"
 
 service_account_file = "service_account.json"
 spreadsheet_id = "your_google_spreadsheet_id"
 worksheet_name = "your_worksheet_name_in_spreadsheet"
-pdf_folder_name = "your_file_name"
+pdf_folder_name = "your_folder_name"
 start_row = 5
 
 col_map = {

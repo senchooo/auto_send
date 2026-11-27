@@ -1,3 +1,5 @@
+import logging
+from logging.handlers import RotatingFileHandler
 import sys
 from pathlib import Path
 
@@ -8,10 +10,37 @@ from gsheet_manager import SheetManager
 from wa_builder import WaBuilder
 from models import QueueItem
 
-try:
-    import credentials
-except ImportError as exc:
-    raise RuntimeError('credentials.py not found. create it from credentials_example.py first') from exc
+logger = logging.getLogger(__name__)
+
+
+def setup_logging(base_dir: Path) -> None:
+    log_dir = base_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / "app.log"
+
+    root_logger = logging.getLogger()
+    root_logger.setLevel(logging.INFO)
+    root_logger.handlers.clear()
+
+    file_formatter = logging.Formatter("%(asctime)s | %(levelname)-8s | %(name)s | %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    file_handler = RotatingFileHandler(
+        log_file,
+        maxBytes=1_000_000,
+        backupCount=3,
+        encoding="utf-8"
+    )
+    file_handler.setFormatter(file_formatter)
+
+    console_formatter = logging.Formatter("[%(levelname)s] %(message)s")
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setFormatter(console_formatter)
+
+    root_logger.addHandler(file_handler)
+    root_logger.addHandler(console_handler)
+
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
+    logging.getLogger("google").setLevel(logging.WARNING)
+
 
 def _process_queue(queue_list: list[QueueItem], bot: PacsExtractor, wa_builder: WaBuilder, sheet_manager: SheetManager) -> tuple[int, int]:
     success_count = 0
@@ -19,35 +48,42 @@ def _process_queue(queue_list: list[QueueItem], bot: PacsExtractor, wa_builder: 
 
     for item in queue_list:
         if bot.is_page_closed:
-            print("[STOP] Browser page closed unexpectedly. Remaining queue preserved.")
+            logger.error("[STOP] Browser page closed unexpectedly. Remaining queue preserved.")
             break
 
-        print(f"\nProcessing row {item.row_number}: {item.px.name}")
+        logger.info("Processing row %s (accession: %s)", item.row_number, item.px.accession)
 
         try:
             _, url_pacs = bot.extracting(item.px)
             wa_url = wa_builder.create_wa_link(px=item.px, link_pacs=url_pacs)
             sheet_manager.mark_success(row_number=item.row_number, px=item.px, wa_url=wa_url)
             success_count += 1
-            print(f"Row {item.row_number} updated to spreadsheet")
+            logger.info("Row %s updated to spreadsheet", item.row_number)
 
         except Exception as exc:
             if bot.is_page_closed:
-                print(f"[STOP] Browser closed while processing row {item.row_number}: {exc}")
+                logger.error("[STOP] Browser closed while processing row %s: %s", item.row_number, exc)
                 break
 
             failed_count += 1
-            print(f"Error on row {item.row_number}: {exc}")
+            logger.error("Error on row %s: %s", item.row_number, exc)
             try:
                 sheet_manager.mark_error(item.row_number, str(exc))
             except Exception as sheet_exc:
-                print(f"Failed to write error status to spreadsheet on row {item.row_number}: {sheet_exc}")
+                logger.error("Failed to write error status to spreadsheet on row %s: %s", item.row_number, sheet_exc)
 
     return success_count, failed_count
 
+
 def main() -> int:
+    try:
+        import credentials
+    except ImportError as exc:
+        raise RuntimeError("credentials.py not found. create it from credentials_example.py first") from exc
+
     base_dir = Path(__file__).resolve().parent
-    folder_pdf = base_dir / getattr(credentials, "pdf_folder_name", "hasil_pdf")
+    pdf_folder_name = str(getattr(credentials, "pdf_folder_name", "") or "").strip() or "hasil_pdf"
+    folder_pdf = base_dir / pdf_folder_name
 
     sa_file = str(getattr(credentials, "service_account_file", "") or "").strip()
     sa_path = base_dir / sa_file
@@ -64,11 +100,12 @@ def main() -> int:
 
     queue_list = sheet_manager.get_pending_queue()
     if not queue_list:
-        print("No pending queue to process.")
+        logger.info("No pending queue to process.")
         return 0
     
     wa_builder = WaBuilder(message_template=credentials.wa_template)
-    headless_mode = getattr(credentials, "headless_mode", False)
+    headless_mode = bool(getattr(credentials, "headless_mode", True))
+    browser_channel = str(getattr(credentials, "browser_channel", "") or "").strip()
         
     with sync_playwright() as pw:
         browser = None
@@ -76,7 +113,8 @@ def main() -> int:
         bot = None
             
         try:
-            browser = pw.chromium.launch(headless=headless_mode)
+            logger.info("Launch Browser (headless=%s, channel=%s)", headless_mode, browser_channel or "bundled-chromium")
+            browser = pw.chromium.launch(headless=headless_mode, channel=browser_channel)
             context = browser.new_context()    
             bot = PacsExtractor(
                 context=context,
@@ -89,7 +127,7 @@ def main() -> int:
             try:
                 bot.login()
             except Exception as exc:
-                print(f"Process canceled because login failed: {exc}")
+                logger.error("Process canceled because login failed: %s", exc)
                 return 1
 
             success_count, failed_count = _process_queue(queue_list=queue_list, bot=bot, wa_builder=wa_builder, sheet_manager=sheet_manager)
@@ -103,10 +141,22 @@ def main() -> int:
                         pass
                         
     skipped_count = len(queue_list) - (success_count + failed_count)
-    print(f"\nBatch finished: {success_count} succeeded, {failed_count} failed, {skipped_count} skipped (total {len(queue_list)})")
+    logger.info("Batch finished: %s succeeded, %s failed, %s skipped (total %s)", success_count, failed_count, skipped_count, len(queue_list))
     return 0 if failed_count == 0 and skipped_count == 0 else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    base_dir = Path(__file__).resolve().parent
+    setup_logging(base_dir)
+    logger.info("=" * 50)
+    logger.info("Starting auto_send session")
+
+    try:
+        exit_code = main()
+    except Exception:
+        logger.exception("Fatal error terminated the program")
+        exit_code = 1
+
+    logger.info("Session ended with exit code %s", exit_code)
+    sys.exit(exit_code)
 

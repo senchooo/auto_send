@@ -41,7 +41,7 @@ class WaBuilder:
     def compose(self, px: DataPx, link_pacs: str) -> str:
         clean_link = (link_pacs or "").strip()
         if not clean_link:
-            raise ValueError(f"Empty PACS link for {px.name}")
+            raise ValueError(f"Empty PACS link for {px.accession}")
 
         greeting = self._get_wib_greeting()
 
@@ -55,7 +55,7 @@ class WaBuilder:
 
     def create_wa_link(self, px: DataPx, link_pacs: str) -> str:
         if not px.is_valid_wa:
-            raise ValueError(f"Invalid WA Number for {px.name}: {px.wa_number}")
+            raise ValueError(f"Invalid WA Number for {px.accession}")
 
         message = self.compose(px, link_pacs)
         encoded_message = quote(message, safe="")

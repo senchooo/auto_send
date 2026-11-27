@@ -1,9 +1,12 @@
 from pathlib import Path
+import logging
 
 import gspread
 from gspread.utils import rowcol_to_a1, ValueInputOption
 
 from models import DataPx, QueueItem
+
+logger = logging.getLogger(__name__)
 
 
 class SheetManager:
@@ -62,7 +65,7 @@ class SheetManager:
         ]
 
     def get_pending_queue(self) -> list[QueueItem]:
-        print("Reading queue from spreadsheet")
+        logger.info("Reading queue from spreadsheet")
         all_rows = self.sheet.get_all_values()
         queue: list[QueueItem] = []
         error_payload: list[dict] = []
@@ -83,7 +86,7 @@ class SheetManager:
 
                 error_reason = px.validate_for_queue()
                 if error_reason:
-                    print(f"[WARNING] Row {row_idx} skipped: {error_reason}")
+                    logger.warning("Row %s skipped: %s", row_idx, error_reason)
                     error_payload.extend(self._build_error_payload(row_idx, error_reason))
                     continue
 
@@ -92,7 +95,7 @@ class SheetManager:
         if error_payload:
             self.sheet.batch_update(error_payload, value_input_option=ValueInputOption.user_entered)
         
-        print(f"Found {len(queue)} patient in queue")
+        logger.info("Found %s patient in queue", len(queue))
         return queue
 
     def mark_success(self, row_number: int, wa_url: str, px: DataPx) -> None:

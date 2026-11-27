@@ -1,5 +1,6 @@
 import re
 from pathlib import Path
+import logging
 
 from playwright.sync_api import (
     Page, 
@@ -10,6 +11,8 @@ from playwright.sync_api import (
     )
 
 from models import DataPx
+
+logger = logging.getLogger(__name__)
 
 
 class PacsExtractor:
@@ -45,7 +48,7 @@ class PacsExtractor:
             pass
 
     def login(self) -> None:
-        print('Accessing PACS...')
+        logger.info('Accessing PACS...')
 
         # Check server & internet connection
         try:
@@ -67,7 +70,7 @@ class PacsExtractor:
 
         # login
         try:
-            print('Processing login...')
+            logger.info('Processing login...')
             self.page.get_by_role("textbox", name="Enter your username").fill(self.username, timeout=10000)
             self.page.get_by_role("textbox", name="Enter your password").fill(self.password, timeout=10000)
             self.page.get_by_role("button", name=re.compile("Sign In", re.IGNORECASE)).click()
@@ -78,12 +81,12 @@ class PacsExtractor:
         try:
             accession_column = self.page.get_by_role("textbox", name="Accession No.")
             pwexpect(accession_column).to_be_visible(timeout=15000)
-            print("Login success")
+            logger.info("Login success")
         except AssertionError as err:
             raise RuntimeError("Login failed, check username, password or server status") from err
 
     def _search_accession(self, px: DataPx) -> None:
-        print(f"Searching accession {px.accession}...")
+        logger.info("Searching accession %s...", px.accession)
 
         search_box = self.page.get_by_role("textbox", name="Accession No.")
         search_box.clear()
@@ -118,7 +121,7 @@ class PacsExtractor:
         if not pacs_rm or DataPx.normalize_rm(pacs_rm) != px.normalized_rm:
             raise ValueError(f"RM mismatch (Sheet: {px.rm or 'empty'} vs PACS: {pacs_rm or 'empty'})")
         
-        print('Accession & RM verified, start extracting data...')
+        logger.info('Accession & RM verified, start extracting data...')
 
         px.date_exam = row.locator('td[data-title="Study Date"]').inner_text().strip()
         px.time_exam = row.locator('td[data-title="Study Time"]').inner_text().strip()
@@ -127,7 +130,7 @@ class PacsExtractor:
         row.get_by_role("cell").first.click()
 
     def _download_pdf(self, px: DataPx) -> list[Path]:
-        print("Downloading PDF report...")
+        logger.info("Downloading PDF report...")
 
         show_report_btn = self.page.get_by_role("link", name=re.compile("Show Report", re.IGNORECASE))
         try:
@@ -168,20 +171,20 @@ class PacsExtractor:
             has_link_pdf = btn_link_pdf.count() > 0 and btn_link_pdf.first.is_visible()
 
             if special_exam:
-                print("Mode: special exam (link PDF + attachment panel)")
+                logger.info("Mode: special exam (link PDF + attachment panel)")
                 all_btn = ([btn_link_pdf.first] if has_link_pdf else []) + btn_download.all()
             elif has_link_pdf:
-                print("Mode: standard PDF link")
+                logger.info("Mode: standard PDF link")
                 all_btn = [btn_link_pdf.first]
             else:
-                print("Mode: attachment panel buttons")
+                logger.info("Mode: attachment panel buttons")
                 all_btn = btn_download.all()
 
             total_btn = len(all_btn)
             if total_btn == 0:
                 raise ValueError("No downloadable report file found")
             
-            print(f"Detected {total_btn} report file to download")
+            logger.info("Detected %s report file to download", total_btn)
 
             clean_name = self._clean_filename(px.name)
             exam_name = self._clean_filename(px.exam)
@@ -210,7 +213,7 @@ class PacsExtractor:
                     raise
 
                 download_list.append(download_path)
-                print(f"[{idx}/{total_btn}] PDF report saved to {download_path}")
+                logger.info("[%s/%s] PDF report saved (accession: %s)", idx, total_btn, px.accession)
 
                 for popup in extra_popup:
                     self._safe_close(popup)
@@ -224,7 +227,7 @@ class PacsExtractor:
             self._safe_close(page_report)
 
     def _create_link(self) -> str:
-        print("Creating PACS share link...")
+        logger.info("Creating PACS share link...")
 
         self.page.get_by_role("button", name=re.compile("Share", re.IGNORECASE)).click()
         with self.page.expect_popup(timeout=15000) as page2_info:
@@ -251,7 +254,7 @@ class PacsExtractor:
                 raise ValueError(f"PACS link not found: {position}")
 
             link_pacs = match.group(0).strip()
-            print(f"PACS link found: {link_pacs}")
+            logger.info("PACS share link generated successfully")
             return link_pacs
 
         finally:
@@ -263,7 +266,7 @@ class PacsExtractor:
             path_pdf = self._download_pdf(px)
             link_pacs = self._create_link()
 
-            print(f"All data for accession {px.accession} successfully extracted")
+            logger.info("All data for accession %s successfully extracted", px.accession)
             return path_pdf, link_pacs
 
         except Exception:

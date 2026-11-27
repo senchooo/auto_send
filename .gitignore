@@ -2,15 +2,38 @@ venv/
 .venv/
 env/
 .env
+.env.*
 __pycache__/
 *.pyc
 *.py[cod]
+*$py.class
 .vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
 
 credentials.py
 service_account.json
+*service*account*.json
+*.pem
+*.key
 *.pdf
 hasil_pdf/
 wa_session/
+
+logs/
+*.log
+*.log.*
+
+python_embed/
+browsers/
+dist/
+build/
+*.spec
+*.zip
 
 
