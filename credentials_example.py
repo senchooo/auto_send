@@ -10,6 +10,7 @@ spreadsheet_id = "your_google_spreadsheet_id"
 worksheet_name = "your_worksheet_name_in_spreadsheet"
 pdf_folder_name = "your_folder_name"
 start_row = 5
+formula_sep = ";"
 
 col_map = {
     "name": 1,

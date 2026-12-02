@@ -16,7 +16,12 @@ logger = logging.getLogger(__name__)
 
 
 class PacsExtractor:
+    SPECIAL_EXAM_KEYWORDS = ("cardiac",)
+
     def __init__(self, context: BrowserContext, username: str, password: str, folder_download: str | Path, url_login: str) -> None:
+        if not url_login or not username or not password:
+            raise ValueError("PACS url_login, username, and password are required")
+
         self.context = context
         self.username = username
         self.password = password
@@ -32,7 +37,7 @@ class PacsExtractor:
     @staticmethod
     def _clean_filename(text: str) -> str:
         cleaned = re.sub(r'[\\/*?:"<>|]', "-", str(text or ""))
-        return " ".join(cleaned.split())
+        return " ".join(cleaned.split()).rstrip(". ")
 
     @staticmethod
     def _first_error_line(err: pwerror) -> str:
@@ -167,8 +172,9 @@ class PacsExtractor:
             else:
                 px.time_read = "-"
 
-            special_exam = "cardiac" in px.exam.strip().lower()
-            has_link_pdf = btn_link_pdf.count() > 0 and btn_link_pdf.first.is_visible()
+            exam_lower = px.exam.lower()
+            special_exam = any(k in exam_lower for k in self.SPECIAL_EXAM_KEYWORDS)
+            has_link_pdf = btn_link_pdf.first.is_visible()
 
             if special_exam:
                 logger.info("Mode: special exam (link PDF + attachment panel)")

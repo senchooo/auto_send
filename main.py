@@ -20,7 +20,9 @@ def setup_logging(base_dir: Path) -> None:
 
     root_logger = logging.getLogger()
     root_logger.setLevel(logging.INFO)
-    root_logger.handlers.clear()
+    for handler in root_logger.handlers[:]:
+        root_logger.removeHandler(handler)
+        handler.close()
 
     file_formatter = logging.Formatter("%(asctime)s | %(levelname)-8s | %(name)s | %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
     file_handler = RotatingFileHandler(
@@ -95,7 +97,8 @@ def main() -> int:
         spreadsheet_id=credentials.spreadsheet_id,
         worksheet_name=credentials.worksheet_name,
         col_map=credentials.col_map,
-        start_row=getattr(credentials, "start_row", 5)
+        start_row=getattr(credentials, "start_row", 5),
+        formula_sep=getattr(credentials, "formula_sep", ";")
     )
 
     queue_list = sheet_manager.get_pending_queue()
@@ -105,7 +108,7 @@ def main() -> int:
     
     wa_builder = WaBuilder(message_template=credentials.wa_template)
     headless_mode = bool(getattr(credentials, "headless_mode", True))
-    browser_channel = str(getattr(credentials, "browser_channel", "") or "").strip()
+    browser_channel = str(getattr(credentials, "browser_channel", "") or "").strip() or None
         
     with sync_playwright() as pw:
         browser = None
@@ -148,7 +151,6 @@ def main() -> int:
 if __name__ == "__main__":
     base_dir = Path(__file__).resolve().parent
     setup_logging(base_dir)
-    logger.info("=" * 50)
     logger.info("Starting auto_send session")
 
     try:

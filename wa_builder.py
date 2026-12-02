@@ -40,8 +40,8 @@ class WaBuilder:
 
     def compose(self, px: DataPx, link_pacs: str) -> str:
         clean_link = (link_pacs or "").strip()
-        if not clean_link:
-            raise ValueError(f"Empty PACS link for {px.accession}")
+        if not clean_link or not clean_link.startswith(("http://", "https://")):
+            raise ValueError(f"Invalid or empty PACS link for {px.accession}")
 
         greeting = self._get_wib_greeting()
 

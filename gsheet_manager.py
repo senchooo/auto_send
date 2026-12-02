@@ -1,12 +1,17 @@
 from pathlib import Path
 import logging
+import time
+from typing import Callable, TypeVar
 
 import gspread
 from gspread.utils import rowcol_to_a1, ValueInputOption
+from gspread.exceptions import APIError
+from requests.exceptions import RequestException
 
 from models import DataPx, QueueItem
 
 logger = logging.getLogger(__name__)
+T = TypeVar("T")
 
 
 class SheetManager:
@@ -23,7 +28,10 @@ class SheetManager:
         "link_wa"
     )
 
-    def __init__(self, service_acc_path: str | Path, spreadsheet_id: str, worksheet_name: str, col_map: dict[str, int], start_row: int = 5) -> None:
+    RETRYABLE_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
+    MAX_ERROR_LENGTH = 200
+
+    def __init__(self, service_acc_path: str | Path, spreadsheet_id: str, worksheet_name: str, col_map: dict[str, int], start_row: int = 5, formula_sep: str = ";") -> None:
         missing_cols = [col for col in self.REQUIRED_COLUMNS if col not in col_map]
         if missing_cols:
             raise ValueError(f"Missing required col_map keys: {', '.join(missing_cols)}")
@@ -32,13 +40,47 @@ class SheetManager:
         if invalid_cols:
             raise ValueError(f"col_map values must be integer >= 1: {', '.join(invalid_cols)}")
 
+        seen_indices: dict[int, str] = {}
+        duplicates: list[str] = []
+        for key, val in col_map.items():
+            if val in seen_indices:
+                duplicates.append(f"{seen_indices[val]} & {key} -> col {val}")
+            else:
+                seen_indices[val] = key
+
+        if duplicates:
+            raise ValueError(f"Duplicate col_map indices: {', '.join(duplicates)}")
+
         if isinstance(start_row, bool) or not isinstance(start_row, int) or start_row < 1:
             raise ValueError("start_row must be an integer >= 1")
 
         self.client = gspread.service_account(filename=Path(service_acc_path))
-        self.sheet = self.client.open_by_key(spreadsheet_id).worksheet(worksheet_name)
+        self.sheet = self._execute_with_retry(lambda: self.client.open_by_key(spreadsheet_id).worksheet(worksheet_name))
         self.col_map = col_map
         self.start_row = start_row
+        self.formula_sep = formula_sep
+
+    @classmethod
+    def _execute_with_retry(cls, func: Callable[[], T], max_attempts: int = 3) -> T:
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return func()
+            except (APIError, RequestException) as err:
+                status_code = None
+                if isinstance(err, APIError):
+                    status_code = getattr(err, "code", None) or getattr(getattr(err, "response", None), "status_code", None)
+
+                is_retryable = (isinstance(err, RequestException) or status_code in cls.RETRYABLE_HTTP_CODES)
+                if not is_retryable or attempt == max_attempts:
+                    raise
+
+                wait_sec = 2 ** (attempt-1)
+                logger.warning("Google Sheets transient error (attempt %s/%s, retry in %ss): %s", attempt, max_attempts, wait_sec, err)
+                time.sleep(wait_sec)
+        raise RuntimeError("Unreachable retry state")
+
+    def _batch_update(self, payload: list[dict]) -> None:
+        self._execute_with_retry(lambda: self.sheet.batch_update(payload, value_input_option=ValueInputOption.user_entered))
 
     def _get_val(self, row: list[str], key: str) -> str:
         if key not in self.col_map:
@@ -51,7 +93,7 @@ class SheetManager:
 
     def _build_error_payload(self, row_number: int, error_msg: str) -> list[dict]:
         lines = str(error_msg or "").strip().splitlines()
-        clean_err = lines[0] if lines else "Unknown Error"
+        clean_err = (lines[0] if lines else "Unknown Error")[: self.MAX_ERROR_LENGTH]
 
         return [
             {
@@ -66,7 +108,7 @@ class SheetManager:
 
     def get_pending_queue(self) -> list[QueueItem]:
         logger.info("Reading queue from spreadsheet")
-        all_rows = self.sheet.get_all_values()
+        all_rows = self._execute_with_retry(self.sheet.get_all_values)
         queue: list[QueueItem] = []
         error_payload: list[dict] = []
 
@@ -93,14 +135,14 @@ class SheetManager:
                 queue.append(QueueItem(row_number=row_idx, px=px))
 
         if error_payload:
-            self.sheet.batch_update(error_payload, value_input_option=ValueInputOption.user_entered)
+            self._batch_update(error_payload)
         
         logger.info("Found %s patient in queue", len(queue))
         return queue
 
     def mark_success(self, row_number: int, wa_url: str, px: DataPx) -> None:
         safe_wa_url = wa_url.replace('"', '""')
-        wa_formula = f'=HYPERLINK("{safe_wa_url}"; "Send WA")'
+        wa_formula = f'=HYPERLINK("{safe_wa_url}"{self.formula_sep} "Send WA")'
 
         payload = [
             {
@@ -121,8 +163,7 @@ class SheetManager:
             }
         ]
 
-        self.sheet.batch_update(payload, value_input_option=ValueInputOption.user_entered)
+        self._batch_update(payload)
 
     def mark_error(self, row_number: int, error_msg: str) -> None:
-        payload = self._build_error_payload(row_number, error_msg)
-        self.sheet.batch_update(payload, value_input_option=ValueInputOption.user_entered)
+        self._batch_update(self._build_error_payload(row_number, error_msg))
