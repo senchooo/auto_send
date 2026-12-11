@@ -8,30 +8,35 @@ from gspread.utils import rowcol_to_a1, ValueInputOption
 from gspread.exceptions import APIError
 from requests.exceptions import RequestException
 
-from models import DataPx, QueueItem
+from models import PatientRecord, QueueItem
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 
 class SheetManager:
+    """Manages reading queued rows and batch-updating statuses in Google Sheets"""
+
     REQUIRED_COLUMNS = (
         "name",
-        "rm",
+        "mrn",
         "exam",
-        "time_exam",
-        "time_read",
+        "exam_time",
+        "report_time",
         "accession",
-        "wa_number",
+        "whatsapp_number",
         "trigger",
         "status",
-        "link_wa"
+        "whatsapp_link"
     )
 
+    # HTTP status codes considered transient and safe to retry with backoff
     RETRYABLE_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
     MAX_ERROR_LENGTH = 200
 
-    def __init__(self, service_acc_path: str | Path, spreadsheet_id: str, worksheet_name: str, col_map: dict[str, int], start_row: int = 5, formula_sep: str = ";") -> None:
+    def __init__(self, service_account_path: str | Path, spreadsheet_id: str, worksheet_name: str, col_map: dict[str, int], start_row: int = 5, formula_sep: str = ";") -> None:
+        # Validate column mapping to prevent late keyError or accidental
+        # overwrites across overlapping column indices
         missing_cols = [col for col in self.REQUIRED_COLUMNS if col not in col_map]
         if missing_cols:
             raise ValueError(f"Missing required col_map keys: {', '.join(missing_cols)}")
@@ -54,7 +59,7 @@ class SheetManager:
         if isinstance(start_row, bool) or not isinstance(start_row, int) or start_row < 1:
             raise ValueError("start_row must be an integer >= 1")
 
-        self.client = gspread.service_account(filename=Path(service_acc_path))
+        self.client = gspread.service_account(filename=Path(service_account_path))
         self.sheet = self._execute_with_retry(lambda: self.client.open_by_key(spreadsheet_id).worksheet(worksheet_name))
         self.col_map = col_map
         self.start_row = start_row
@@ -62,6 +67,7 @@ class SheetManager:
 
     @classmethod
     def _execute_with_retry(cls, func: Callable[[], T], max_attempts: int = 3) -> T:
+        """Run Google Sheet API call with exponential backoff on transient failures"""
         for attempt in range(1, max_attempts + 1):
             try:
                 return func()
@@ -83,6 +89,7 @@ class SheetManager:
         self._execute_with_retry(lambda: self.sheet.batch_update(payload, value_input_option=ValueInputOption.user_entered))
 
     def _get_val(self, row: list[str], key: str) -> str:
+        """Safely retrieve and strip a cell value using 1-based column map"""
         if key not in self.col_map:
             return ""
 
@@ -92,6 +99,7 @@ class SheetManager:
         return ""
 
     def _build_error_payload(self, row_number: int, error_msg: str) -> list[dict]:
+        """Build batch payload that logs the error and unchecks the trigger box"""
         lines = str(error_msg or "").strip().splitlines()
         clean_err = (lines[0] if lines else "Unknown Error")[: self.MAX_ERROR_LENGTH]
 
@@ -107,6 +115,8 @@ class SheetManager:
         ]
 
     def get_pending_queue(self) -> list[QueueItem]:
+        """Fetch row marked for processing (trigger=TRUE and status != DONE)
+        invalid rows are collected and written back in a single batch_update call"""
         logger.info("Reading queue from spreadsheet")
         all_rows = self._execute_with_retry(self.sheet.get_all_values)
         queue: list[QueueItem] = []
@@ -117,22 +127,22 @@ class SheetManager:
             status_val = self._get_val(row, "status").upper()
 
             if trigger_val == "TRUE" and not status_val.startswith("DONE"):
-                px = DataPx(
+                patient = PatientRecord(
                     accession=self._get_val(row, "accession"),
                     name=self._get_val(row, "name"),
                     exam=self._get_val(row, "exam"),
-                    rm=self._get_val(row, "rm"),
-                    wa_number=self._get_val(row, "wa_number"),
-                    date_exam=self._get_val(row, "date_exam")
+                    mrn=self._get_val(row, "mrn"),
+                    whatsapp_number=self._get_val(row, "whatsapp_number"),
+                    exam_date=self._get_val(row, "exam_date")
                 )
 
-                error_reason = px.validate_for_queue()
+                error_reason = patient.validate_for_queue()
                 if error_reason:
                     logger.warning("Row %s skipped: %s", row_idx, error_reason)
                     error_payload.extend(self._build_error_payload(row_idx, error_reason))
                     continue
 
-                queue.append(QueueItem(row_number=row_idx, px=px))
+                queue.append(QueueItem(row_number=row_idx, patient=patient))
 
         if error_payload:
             self._batch_update(error_payload)
@@ -140,30 +150,34 @@ class SheetManager:
         logger.info("Found %s patient in queue", len(queue))
         return queue
 
-    def mark_success(self, row_number: int, wa_url: str, px: DataPx) -> None:
-        safe_wa_url = wa_url.replace('"', '""')
-        wa_formula = f'=HYPERLINK("{safe_wa_url}"{self.formula_sep} "Send WA")'
+    def mark_success(self, row_number: int, whatsapp_url: str, patient: PatientRecord) -> None:
+        """Write extracted timestamps, DONE status, and clickable Whatsapp hyperlink"""
+        # Escape double quotes inside URL to keep HYPERLINK formula valid
+        safe_url = whatsapp_url.replace('"', '""')
+        # Use configurable formula separator (';' for ID/EU locales, ',' for US)
+        whatsapp_formula = f'=HYPERLINK("{safe_url}"{self.formula_sep} "Send WhatsApp")'
 
         payload = [
             {
-                "range": rowcol_to_a1(row_number, self.col_map["time_exam"]),
-                "values": [[px.time_exam or "-"]]
+                "range": rowcol_to_a1(row_number, self.col_map["exam_time"]),
+                "values": [[patient.exam_time or "-"]]
             },
             {
-                "range": rowcol_to_a1(row_number, self.col_map["time_read"]),
-                "values": [[px.time_read or "-"]]
+                "range": rowcol_to_a1(row_number, self.col_map["report_time"]),
+                "values": [[patient.report_time or "-"]]
             },
             {
                 "range": rowcol_to_a1(row_number, self.col_map["status"]),
                 "values": [["DONE"]]
             },
             {
-                "range": rowcol_to_a1(row_number, self.col_map["link_wa"]),
-                "values": [[wa_formula]]
+                "range": rowcol_to_a1(row_number, self.col_map["whatsapp_link"]),
+                "values": [[whatsapp_formula]]
             }
         ]
 
         self._batch_update(payload)
 
     def mark_error(self, row_number: int, error_msg: str) -> None:
+        """Record row-level error and reset its checkbox"""
         self._batch_update(self._build_error_payload(row_number, error_msg))
