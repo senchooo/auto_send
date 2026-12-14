@@ -36,15 +36,23 @@ class PatientRecord:
 
     @classmethod
     def _normalize_whatsapp(cls, value: object) -> str:
-        """Convert raw phone input into E.164 digits without a leading '+' sign"""
+        """Convert raw phone input into E.164 digits without a leading '+' sign.
+        International numbers use the ITU '00' exit prefix (e.g., 0061..., 0081...)
+        """
         raw_digits = re.sub(r"\D", "", "" if value is None else str(value))
         if not raw_digits:
             return ""
 
         cc = cls.DEFAULT_COUNTRY_CODE
+
+        # International '00' prefix (check local '0062' first to also fix '006208...')
         if raw_digits.startswith(f"00{cc}"):
             remainder = raw_digits[len(cc) + 2 :].lstrip("0")
             return f"{cc}{remainder}" if remainder else ""
+        if raw_digits.startswith("00"):
+            return raw_digits[2:].lstrip("0")
+
+        # local number normalization        
         if raw_digits.startswith(f"{cc}0"):
             remainder = raw_digits[len(cc) + 1 :].lstrip("0")
             return f"{cc}{remainder}" if remainder else ""
@@ -53,6 +61,7 @@ class PatientRecord:
             return f"{cc}{remainder}" if remainder else ""
         if raw_digits.startswith("8"):
             return f"{cc}{raw_digits}"
+        
         return raw_digits
 
     def __post_init__(self) -> None:

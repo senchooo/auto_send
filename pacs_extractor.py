@@ -137,7 +137,7 @@ class PacsExtractor:
         # Two-factor identity cross-check (Accession + MRN)
         pacs_mrn = row.locator('td[data-title="Patient ID"]').inner_text().strip()
         if not pacs_mrn or PatientRecord.normalize_mrn(pacs_mrn) != patient.normalized_mrn:
-            raise ValueError(f"MRN mismatch (Sheet: {patient.mrn or 'empty'} vs PACS: {pacs_mrn or 'empty'})")
+            raise ValueError(f"MRN mismatch (Spreadsheets: {patient.mrn or 'empty'} vs PACS: {pacs_mrn or 'empty'})")
         
         logger.info('Accession & MRN verified, extracting study data')
 
@@ -162,7 +162,7 @@ class PacsExtractor:
 
         # Track secondary tabs spawned by PACS during PDF clicks to prevent tab leaks
         extra_popup: list[Page] = []
-        report_page.on("popup", extra_popup.append)
+        report_page.on("popup", lambda popup: extra_popup.append(popup))
 
         downloaded_path: list[Path] = []
 
